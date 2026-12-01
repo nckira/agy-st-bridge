@@ -141,6 +141,92 @@ function normalizeContent(content) {
   return content == null ? '' : String(content);
 }
 
+function formatMessageBody(msg) {
+  const parts = [];
+  const text = normalizeContent(msg?.content);
+  if (text) parts.push(text);
+
+  if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
+    for (const tc of msg.tool_calls) {
+      const fnName = tc?.function?.name || 'unknown_tool';
+      const rawArgs = tc?.function?.arguments ?? '';
+      let renderedArgs = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+      try {
+        const parsed = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const keys = Object.keys(parsed);
+          if (keys.length === 1 && typeof parsed[keys[0]] === 'string') {
+            renderedArgs = parsed[keys[0]];
+          }
+        }
+      } catch {
+        // keep raw string
+      }
+      parts.push(`[Tool Call: ${fnName}]\n${renderedArgs}`);
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function detectOutputToolWrapper(body) {
+  if (!body || body.tool_choice === 'none') return null;
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  if (tools.length === 0) return null;
+
+  const forcedName =
+    typeof body.tool_choice === 'object' && body.tool_choice?.type === 'function'
+      ? body.tool_choice?.function?.name
+      : null;
+
+  const OUTPUT_ARG_NAMES = new Set(['response', 'content', 'text', 'output', 'reply', 'story', 'markdown', 'narrative']);
+  const OUTPUT_FN_RE = /(submit|output|content|reply|emit|story|response|izumi)/i;
+
+  const candidates = [];
+  for (const t of tools) {
+    if (t?.type !== 'function' || !t.function?.name) continue;
+    const fn = t.function;
+    if (forcedName && fn.name !== forcedName) continue;
+    if (/do\s+not\s+invoke/i.test(String(fn.description || ''))) continue;
+
+    const props = fn.parameters?.properties;
+    if (!props || typeof props !== 'object') continue;
+    const keys = Object.keys(props);
+    if (keys.length !== 1) continue;
+
+    const key = keys[0];
+    const propSchema = props[key];
+    if (propSchema?.type && propSchema.type !== 'string') continue;
+
+    candidates.push({ toolName: fn.name, argKey: key, desc: String(fn.description || '') });
+  }
+
+  if (candidates.length === 0) return null;
+  if (forcedName) return { toolName: candidates[0].toolName, argKey: candidates[0].argKey };
+
+  const preferred = candidates.find(
+    (c) => OUTPUT_ARG_NAMES.has(c.argKey.toLowerCase()) || OUTPUT_FN_RE.test(c.toolName) || OUTPUT_FN_RE.test(c.desc)
+  );
+  if (preferred) return { toolName: preferred.toolName, argKey: preferred.argKey };
+  return null;
+}
+
+function unwrapIfDoubleEncoded(replyText, argKey) {
+  const trimmed = replyText.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return replyText;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const keys = Object.keys(parsed);
+      if (keys.length === 1 && keys[0] === argKey && typeof parsed[argKey] === 'string') {
+        return parsed[argKey];
+      }
+    }
+  } catch {
+    // not JSON, return raw text
+  }
+  return replyText;
+}
+
 function isProbeRequest(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   if (messages.length === 0) return true;
@@ -170,8 +256,9 @@ function inspectWarnings(text) {
 
 function renderPromptMarkdown(reqId, body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
-  const fullText = messages.map((m) => normalizeContent(m.content)).join('\n');
+  const fullText = messages.map((m) => formatMessageBody(m)).join('\n');
   const warnings = inspectWarnings(fullText);
+  const outputWrapper = detectOutputToolWrapper(body);
   const lines = [
     `# SillyTavern Request: ${reqId}`,
     '',
@@ -183,6 +270,11 @@ function renderPromptMarkdown(reqId, body) {
     `- **Max Tokens**: ${body.max_tokens ?? 'default'}`,
     `- **Tools**: ${Array.isArray(body.tools) ? body.tools.length : 0}`,
   ];
+  if (outputWrapper) {
+    lines.push(
+      `- **Output Mode**: \`tool_calls -> ${outputWrapper.toolName}({ ${outputWrapper.argKey} })\` — **Submit plain raw reply text ONLY via \`bridge_commit_reply\`; ST-Bridge automatically wraps it into OpenAI \`tool_calls\`.**`
+    );
+  }
   if (warnings.length) {
     lines.push(`- **Diagnostics**: ${warnings.join(' | ')}`);
   }
@@ -191,14 +283,14 @@ function renderPromptMarkdown(reqId, body) {
   messages.forEach((msg, idx) => {
     const role = (msg.role || 'unknown').toUpperCase();
     const name = msg.name ? ` (${msg.name})` : '';
-    lines.push(`## [#${idx + 1}] ${role}${name}`, '', normalizeContent(msg.content), '', '---', '');
+    lines.push(`## [#${idx + 1}] ${role}${name}`, '', formatMessageBody(msg), '', '---', '');
   });
 
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
+  if (Array.isArray(body.tools) && body.tools.length > 0 && !outputWrapper) {
     lines.push('## TOOLS', '', '```json', JSON.stringify(body.tools, null, 2), '```', '');
   }
 
-  return { markdown: lines.join('\n'), warnings, totalChars: fullText.length };
+  return { markdown: lines.join('\n'), warnings, totalChars: fullText.length, outputWrapper };
 }
 
 function archiveFiles(reqId) {
@@ -408,12 +500,13 @@ function createBridgeServer() {
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
         });
-        sendSseChunk(res, completionId, model, { role: 'assistant', content: '' }, null);
+        sendSseChunk(res, completionId, model, { role: 'assistant' }, null);
         heartbeat = setInterval(() => {
           if (!aborted && !res.writableEnded) {
-            // Send a valid empty content delta so SillyTavern forwards it downstream
-            // and reverse proxies (e.g. Cloudflare Tunnel 100s timeout) stay alive.
-            sendSseChunk(res, completionId, model, { content: '' }, null);
+            // Send a valid empty delta chunk so SillyTavern forwards it downstream
+            // and reverse proxies (e.g. Cloudflare Tunnel 100s timeout) stay alive
+            // without polluting either delta.content or delta.tool_calls.
+            sendSseChunk(res, completionId, model, {}, null);
           }
         }, 10000);
       }
@@ -427,20 +520,106 @@ function createBridgeServer() {
       }
 
       if (!result.ok) {
+        const errPayload = {
+          error: {
+            message: `[ST-Bridge] ${result.error}`,
+            type: 'st_bridge_error',
+          },
+        };
         if (isStream) {
-          sendSseChunk(res, completionId, model, { content: `[ST-Bridge Error] ${result.error}` }, 'stop');
+          // SillyTavern's tryParseStreamingError catches `data.error` and pops a red toastr alert!
+          res.write(`data: ${JSON.stringify(errPayload)}\n\n`);
           res.write('data: [DONE]\n\n');
           res.end();
         } else {
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: { message: result.error } }));
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(errPayload));
         }
         archiveFiles(reqId);
         return;
       }
 
-      const replyText = result.text;
-      if (isStream) {
+      const outputWrapper = rendered.outputWrapper;
+      const replyText = outputWrapper
+        ? unwrapIfDoubleEncoded(result.text, outputWrapper.argKey)
+        : result.text;
+
+      if (outputWrapper) {
+        const callId = `call_${reqId}`;
+        const argsJson = JSON.stringify({ [outputWrapper.argKey]: replyText });
+        if (isStream) {
+          sendSseChunk(
+            res,
+            completionId,
+            model,
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: callId,
+                  type: 'function',
+                  function: { name: outputWrapper.toolName, arguments: '' },
+                },
+              ],
+            },
+            null
+          );
+          for (const piece of splitIntoChunks(argsJson, 96)) {
+            if (aborted || res.writableEnded) break;
+            sendSseChunk(
+              res,
+              completionId,
+              model,
+              {
+                tool_calls: [
+                  {
+                    index: 0,
+                    function: { arguments: piece },
+                  },
+                ],
+              },
+              null
+            );
+          }
+          if (!aborted && !res.writableEnded) {
+            sendSseChunk(res, completionId, model, {}, 'tool_calls');
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              id: completionId,
+              object: 'chat.completion',
+              created: Math.floor(Date.now() / 1000),
+              model,
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: callId,
+                        type: 'function',
+                        function: { name: outputWrapper.toolName, arguments: argsJson },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: {
+                prompt_tokens: Math.ceil(JSON.stringify(body.messages || []).length / 4),
+                completion_tokens: Math.ceil(replyText.length / 4),
+                total_tokens: Math.ceil((JSON.stringify(body.messages || []).length + replyText.length) / 4),
+              },
+            })
+          );
+        }
+      } else if (isStream) {
         for (const piece of splitIntoChunks(replyText, 48)) {
           if (aborted || res.writableEnded) break;
           sendSseChunk(res, completionId, model, { content: piece }, null);
@@ -967,7 +1146,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'st-bridge', version: '1.1.1' },
+          serverInfo: { name: 'st-bridge', version: '1.2.0' },
         },
       });
       return;

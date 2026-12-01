@@ -1,8 +1,8 @@
 {
   "name": "st-bridge",
   "displayName": "ST-Bridge",
-  "version": "1.1.1",
-  "description": "Zero-dependency Antigravity plugin connecting native SillyTavern (local PC or phone over LAN/Tailscale) to Antigravity with custom ports, auto-enforced Bearer API key auth, a stateless RP writer subagent, SSE keep-alive, and prompt diagnostics.",
+  "version": "1.2.0",
+  "description": "Zero-dependency Antigravity plugin connecting native SillyTavern (PC or phone over LAN/Tailscale) to Antigravity with custom ports, auto Bearer auth, automatic OpenAI tool_calls output wrapping, native SSE error toasts, and a stateless RP writer subagent.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "nckira",
