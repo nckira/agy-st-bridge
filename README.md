@@ -17,7 +17,7 @@
   - `agy-clean`：干净子 Agent 满血写作（日常 RP 推荐）
   - `agy-fast`：轻量快速子 Agent（`flash` 模型，适合快节奏对话）
   - `agy-debug`：主对话亲自读取 Prompt 并附带未渲染宏 `{{...}}` / EJS `<% ... %>` 体检告警（制卡与排错推荐）
-- **SSE 心跳保活 & 秒级取消 / SSE Keep-Alive & Abort Handling**：等待生成期间每 3 秒发送 `: keep-alive` 注释防超时；酒馆点击停止或重 Roll 时自动标记中止，防队列竞态。
+- **SSE 心跳保活 & 秒级取消 / SSE Keep-Alive & Abort Handling**：等待生成期间每 10 秒发送标准空内容 SSE delta 包（`delta: { content: "" }`），穿透 SillyTavern 后端与 Cloudflare Tunnel 等反代防 100 秒超时；酒馆点击停止或重 Roll 时自动标记中止，防队列竞态。
 - **一键无弹窗启停酒馆 / Headless SillyTavern Launcher**：通过 `/st` 与 `/st off` 一键拉起/关闭本地酒馆与桥接服务。
 
 ---

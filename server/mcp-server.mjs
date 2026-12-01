@@ -408,12 +408,14 @@ function createBridgeServer() {
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
         });
-        sendSseChunk(res, completionId, model, { role: 'assistant' }, null);
+        sendSseChunk(res, completionId, model, { role: 'assistant', content: '' }, null);
         heartbeat = setInterval(() => {
           if (!aborted && !res.writableEnded) {
-            res.write(': keep-alive\n\n');
+            // Send a valid empty content delta so SillyTavern forwards it downstream
+            // and reverse proxies (e.g. Cloudflare Tunnel 100s timeout) stay alive.
+            sendSseChunk(res, completionId, model, { content: '' }, null);
           }
-        }, 3000);
+        }, 10000);
       }
 
       const result = await waitForResponse(reqId, () => aborted);
@@ -965,7 +967,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'st-bridge', version: '1.1.0' },
+          serverInfo: { name: 'st-bridge', version: '1.1.1' },
         },
       });
       return;
