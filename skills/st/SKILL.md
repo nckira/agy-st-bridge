@@ -32,7 +32,7 @@ Connect native SillyTavern (on this PC, or on your phone over LAN / Tailscale) t
 When `wait-next.mjs` exits with `{ event: "new_request", reqId, model, promptFile, replyFile }`:
 
 - **`agy-clean` (default)** or **`agy-fast`**:
-  - Dispatch `invoke_subagent` with `TypeName: "st-writer"`, `Role: "SillyTavern RP Writer"`, `Model: model === "agy-fast" ? "flash" : "inherit"`, instructing it to read `promptFile` and commit via `call_mcp_tool` (`ServerName: "st-bridge_st-bridge"`, `ToolName: "bridge_commit_reply"`): pass `{ "reqId": "<reqId>", "reply": "..." }` for normal replies (plain text even when output tool wrappers are active), or `{ "reqId": "<reqId>", "error": "..." }` if refused/errored so SillyTavern pops a visible error toast.
+  - Dispatch `invoke_subagent` with `TypeName: "st-writer"`, `Role: "SillyTavern RP Writer"`, `Model: model === "agy-fast" ? "flash" : "inherit"`, instructing it to read `promptFile` and commit via `call_mcp_tool` (`ServerName: "st-bridge_st-bridge"`, `ToolName: "bridge_commit_reply"`): pass `{ "reqId": "<reqId>", "reply": "..." }` for normal replies, or `{ "reqId": "<reqId>", "error": "..." }` if refused/errored so ST-Bridge renders the error notice directly inside the SillyTavern message bubble.
   - Immediately re-arm `waitCommand` via `run_command` (`IsDaemon: false`, `WaitMsBeforeAsync: 500`) in the same turn.
 - **`agy-debug`**:
   - Call `bridge_read_request` with `{ "reqId": "<reqId>" }` (or `read_file` on `promptFile`), report any macro/EJS diagnostics, and commit via `bridge_commit_reply` (or `write_file` to `replyFile`).

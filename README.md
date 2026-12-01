@@ -11,9 +11,9 @@
 - **支持手机酒馆（局域网 / Tailscale）& 自动鉴权 / LAN & Tailscale Mode with Auto Auth (`v1.1.0`)**：
   - 支持将 `bridgeHost` 切换至 `0.0.0.0` 或指定局域网 / Tailscale IP，启动时自动探测并列出本机所有可用接入地址（Wi-Fi 局域网 `192.168.x.x` / Tailscale `100.x.y.z`）。
   - 一旦监听非 `127.0.0.1` 地址，**自动强制开启 Bearer API Key 鉴权**（若未配置则自动生成随机 `stbr_...` 密钥），防止同网段误触。
-- **自动兼容工具调用输出封装 & 原生报错弹窗 / Auto `tool_calls` Output Wrapper & Native Error Toasts (`v1.2.0`)**：
+- **自动兼容工具调用输出封装 & 楼层内报错展示 / Auto `tool_calls` Output Wrapper & In-Bubble Error Display (`v1.2.1`)**：
   - 自动识别酒馆预设/扩展中的单字符串输出封装工具（如 `submit_story_output({ response })`、`izumi_content({ content })` 等），将纯正文自动打包为标准 OpenAI `tool_calls`（流式 & 非流式）返回，同时自动展开历史楼层中的 `tool_calls` 上下文。
-  - 子代理报错或拒答时通过标准 SSE `data: {"error": ...}` 推送，直接触发 SillyTavern 右上角红色报错提示框，不再被角色卡正则吞成“空回”。
+  - 子代理报错或拒答时直接将醒目的报错说明写进当前聊天楼层气泡（自动兼容 `<content>` 正则与 `tool_calls` 封装），既不静默变空回，也不会像右上角弹窗那样一闪而过。
 - **自定义端口 & 热切换 / Custom Ports & Hot-Swap**：支持自定义桥接端口（默认 `18765`）与 SillyTavern 端口（默认 `8000`），运行中修改端口/地址/密钥自动热重启。
 - **防膨胀纯净子 Agent / Stateless RP Writer (`st-writer`)**：内置零多余人设的写作子 Agent，每轮干净读取酒馆完整 Prompt 并回写，不污染主对话上下文。
 - **三模式路由 / 3 Model Modes**：

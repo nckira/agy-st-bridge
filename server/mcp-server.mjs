@@ -290,7 +290,8 @@ function renderPromptMarkdown(reqId, body) {
     lines.push('## TOOLS', '', '```json', JSON.stringify(body.tools, null, 2), '```', '');
   }
 
-  return { markdown: lines.join('\n'), warnings, totalChars: fullText.length, outputWrapper };
+  const usesContentTag = /<content>[\s\S]*?<\/content>/i.test(fullText);
+  return { markdown: lines.join('\n'), warnings, totalChars: fullText.length, outputWrapper, usesContentTag };
 }
 
 function archiveFiles(reqId) {
@@ -519,30 +520,16 @@ function createBridgeServer() {
         return;
       }
 
-      if (!result.ok) {
-        const errPayload = {
-          error: {
-            message: `[ST-Bridge] ${result.error}`,
-            type: 'st_bridge_error',
-          },
-        };
-        if (isStream) {
-          // SillyTavern's tryParseStreamingError catches `data.error` and pops a red toastr alert!
-          res.write(`data: ${JSON.stringify(errPayload)}\n\n`);
-          res.write('data: [DONE]\n\n');
-          res.end();
-        } else {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(errPayload));
-        }
-        archiveFiles(reqId);
-        return;
-      }
-
       const outputWrapper = rendered.outputWrapper;
-      const replyText = outputWrapper
-        ? unwrapIfDoubleEncoded(result.text, outputWrapper.argKey)
-        : result.text;
+      let replyText;
+      if (!result.ok) {
+        const notice = `> ⚠️ **[ST-Bridge 报错 / 提示]**\n> ${result.error}`;
+        replyText = rendered.usesContentTag ? `<content>\n${notice}\n</content>` : notice;
+      } else {
+        replyText = outputWrapper
+          ? unwrapIfDoubleEncoded(result.text, outputWrapper.argKey)
+          : result.text;
+      }
 
       if (outputWrapper) {
         const callId = `call_${reqId}`;
@@ -1146,7 +1133,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'st-bridge', version: '1.2.0' },
+          serverInfo: { name: 'st-bridge', version: '1.2.1' },
         },
       });
       return;
