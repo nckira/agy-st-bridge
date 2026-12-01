@@ -1,0 +1,17 @@
+{
+  "name": "st-bridge",
+  "displayName": "ST-Bridge",
+  "version": "1.0.0",
+  "description": "Zero-dependency Antigravity plugin that connects native local SillyTavern to Antigravity over 127.0.0.1 with custom ports, a stateless RP writer subagent, SSE keep-alive, and prompt diagnostics.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "nckira",
+    "url": "https://github.com/nckira"
+  },
+  "repository": "https://github.com/nckira/agy-st-bridge",
+  "suggestedPrompts": [
+    "/st",
+    "把 ST-Bridge 桥接端口改到 19000 并启动本地酒馆",
+    "/st off"
+  ]
+}
