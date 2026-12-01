@@ -1,5 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -36,9 +38,47 @@ for (const dir of [DATA_DIR, REQ_DIR, DISPATCH_DIR, RES_DIR, ABORT_DIR, ARCHIVE_
 const DEFAULT_CONFIG = {
   bridgeHost: '127.0.0.1',
   bridgePort: 18765,
+  apiKey: '',
   sillyTavernDir: '',
   sillyTavernPort: 8000,
 };
+
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function generateApiKey() {
+  return `stbr_${crypto.randomBytes(16).toString('hex')}`;
+}
+
+function getLanEndpoints(port) {
+  const ifaces = os.networkInterfaces();
+  const urls = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const info of list || []) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push({ interface: name, ip: info.address, endpoint: `http://${info.address}:${port}/v1` });
+      }
+    }
+  }
+  return urls;
+}
+
+function verifyBearerAuth(req, expectedKey) {
+  if (!expectedKey) return true;
+  const authHeader = String(req.headers.authorization || '');
+  let provided = '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    provided = authHeader.slice(7).trim();
+  } else if (req.headers['x-api-key']) {
+    provided = String(req.headers['x-api-key']).trim();
+  }
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expectedKey, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 function loadConfig() {
   try {
@@ -81,6 +121,7 @@ let httpServer = null;
 let bridgeRunning = false;
 let activeBridgeHost = config.bridgeHost;
 let activeBridgePort = config.bridgePort;
+let activeApiKey = config.apiKey || '';
 let stProcess = null;
 let stRunningPort = null;
 let seq = 0;
@@ -277,7 +318,7 @@ function createBridgeServer() {
   return http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
 
     const url = new URL(req.url || '/', `http://${activeBridgeHost}:${activeBridgePort}`);
 
@@ -290,7 +331,28 @@ function createBridgeServer() {
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
       const pending = fs.readdirSync(REQ_DIR).filter((f) => f.endsWith('.json'));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: true, host: activeBridgeHost, port: activeBridgePort, pending }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          host: activeBridgeHost,
+          port: activeBridgePort,
+          authRequired: Boolean(activeApiKey),
+          pending,
+        })
+      );
+      return;
+    }
+
+    if (!verifyBearerAuth(req, activeApiKey)) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: 'Unauthorized: invalid or missing Bearer API key.',
+            type: 'authentication_error',
+          },
+        })
+      );
       return;
     }
 
@@ -413,28 +475,68 @@ function createBridgeServer() {
   });
 }
 
-async function startBridge(portOverride, persist = true) {
-  const targetPort = portOverride !== undefined ? validatePort(portOverride, 'bridgePort') : config.bridgePort;
-  const targetHost = config.bridgeHost || '127.0.0.1';
+function buildBridgePayload(restarted) {
+  const lanMode = !isLoopbackHost(activeBridgeHost);
+  const lanEndpoints = lanMode ? getLanEndpoints(activeBridgePort) : [];
+  return {
+    running: true,
+    restarted,
+    host: activeBridgeHost,
+    port: activeBridgePort,
+    endpoint: `http://${lanMode ? '127.0.0.1' : activeBridgeHost}:${activeBridgePort}/v1`,
+    authRequired: Boolean(activeApiKey),
+    ...(activeApiKey ? { apiKey: activeApiKey } : {}),
+    ...(lanMode ? { lanEndpoints } : {}),
+    waitCommand: `node "${WAIT_SCRIPT}" --data-dir "${DATA_DIR}"`,
+  };
+}
 
-  if (persist && targetPort !== config.bridgePort) {
-    config.bridgePort = targetPort;
-    saveConfig(config);
+async function startBridge(opts = {}) {
+  const { port: portOverride, host: hostOverride, apiKey: apiKeyOverride, persist = true } = opts;
+  const targetPort = portOverride !== undefined ? validatePort(portOverride, 'bridgePort') : config.bridgePort;
+  const targetHost = hostOverride !== undefined ? String(hostOverride).trim() || '127.0.0.1' : config.bridgeHost || '127.0.0.1';
+  let targetApiKey = apiKeyOverride !== undefined ? String(apiKeyOverride).trim() : String(config.apiKey || '').trim();
+
+  if (targetApiKey === 'auto') {
+    targetApiKey = generateApiKey();
+  }
+  if (!isLoopbackHost(targetHost) && !targetApiKey) {
+    targetApiKey = generateApiKey();
   }
 
-  if (bridgeRunning && activeBridgePort === targetPort && activeBridgeHost === targetHost) {
-    return {
-      running: true,
-      restarted: false,
-      endpoint: `http://${activeBridgeHost}:${activeBridgePort}/v1`,
-      port: activeBridgePort,
-      waitCommand: `node "${WAIT_SCRIPT}" --data-dir "${DATA_DIR}"`,
-    };
+  if (persist) {
+    let dirty = false;
+    if (targetPort !== config.bridgePort) {
+      config.bridgePort = targetPort;
+      dirty = true;
+    }
+    if (targetHost !== config.bridgeHost) {
+      config.bridgeHost = targetHost;
+      dirty = true;
+    }
+    if (targetApiKey !== (config.apiKey || '')) {
+      config.apiKey = targetApiKey;
+      dirty = true;
+    }
+    if (dirty) saveConfig(config);
+  }
+
+  if (
+    bridgeRunning &&
+    activeBridgePort === targetPort &&
+    activeBridgeHost === targetHost &&
+    activeApiKey === targetApiKey
+  ) {
+    return buildBridgePayload(false);
   }
 
   if (bridgeRunning) {
     await stopBridge();
   }
+
+  activeBridgeHost = targetHost;
+  activeBridgePort = targetPort;
+  activeApiKey = targetApiKey;
 
   const srv = createBridgeServer();
   await new Promise((resolve, reject) => {
@@ -447,16 +549,8 @@ async function startBridge(portOverride, persist = true) {
 
   httpServer = srv;
   bridgeRunning = true;
-  activeBridgeHost = targetHost;
-  activeBridgePort = targetPort;
 
-  return {
-    running: true,
-    restarted: true,
-    endpoint: `http://${activeBridgeHost}:${activeBridgePort}/v1`,
-    port: activeBridgePort,
-    waitCommand: `node "${WAIT_SCRIPT}" --data-dir "${DATA_DIR}"`,
-  };
+  return buildBridgePayload(true);
 }
 
 async function stopBridge() {
@@ -666,11 +760,13 @@ function commitReply(reqId, reply, errorText) {
 const TOOLS = [
   {
     name: 'bridge_config',
-    description: 'Read or update persistent ST-Bridge settings (custom bridgePort, sillyTavernDir, sillyTavernPort). If bridgePort changes while running, the HTTP bridge restarts automatically on the new port.',
+    description: 'Read or update persistent ST-Bridge settings (bridgeHost, bridgePort, apiKey, sillyTavernDir, sillyTavernPort). Switching bridgeHost to a non-loopback address (e.g. 0.0.0.0 or a LAN/Tailscale IP) automatically enforces Bearer API key auth and generates a random key if empty.',
     inputSchema: {
       type: 'object',
       properties: {
-        bridgePort: { type: 'integer', description: 'Custom local port for the OpenAI-compatible bridge (1024-65535, default 18765).' },
+        bridgeHost: { type: 'string', description: 'Bind address: "127.0.0.1" (local only, default), "0.0.0.0" (all interfaces for phone/LAN/Tailscale), or a specific LAN/Tailscale IP.' },
+        bridgePort: { type: 'integer', description: 'Custom port for the OpenAI-compatible bridge (1024-65535, default 18765).' },
+        apiKey: { type: 'string', description: 'Optional Bearer API key. Pass "auto" to rotate/generate a random key, or "" to disable auth on 127.0.0.1.' },
         sillyTavernDir: { type: 'string', description: 'Absolute path to local SillyTavern installation directory.' },
         sillyTavernPort: { type: 'integer', description: 'Custom port for local SillyTavern (1024-65535, default 8000).' },
       },
@@ -678,12 +774,14 @@ const TOOLS = [
   },
   {
     name: 'bridge_start',
-    description: 'Start the local OpenAI-compatible bridge HTTP server (127.0.0.1:<port>/v1) and return the wait-next wakeup command.',
+    description: 'Start the OpenAI-compatible bridge HTTP server and return endpoint URLs (including LAN/Tailscale endpoints and API key when bound to a non-loopback host) plus the wait-next wakeup command.',
     inputSchema: {
       type: 'object',
       properties: {
+        host: { type: 'string', description: 'Optional bind host override ("127.0.0.1", "0.0.0.0", or a LAN/Tailscale IP).' },
         port: { type: 'integer', description: 'Optional custom port override (1024-65535).' },
-        persistPort: { type: 'boolean', description: 'Whether to save the port override into config (default true).' },
+        apiKey: { type: 'string', description: 'Optional Bearer API key override ("auto" to generate one).' },
+        persistPort: { type: 'boolean', description: 'Whether to save overrides into config (default true).' },
       },
     },
   },
@@ -746,11 +844,26 @@ const TOOLS = [
 async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'bridge_config': {
-      let portChanged = false;
+      let bridgeChanged = false;
+      if (args.bridgeHost !== undefined) {
+        const nextHost = String(args.bridgeHost).trim() || '127.0.0.1';
+        if (nextHost !== config.bridgeHost) bridgeChanged = true;
+        config.bridgeHost = nextHost;
+      }
       if (args.bridgePort !== undefined) {
         const nextPort = validatePort(args.bridgePort, 'bridgePort');
-        if (nextPort !== config.bridgePort) portChanged = true;
+        if (nextPort !== config.bridgePort) bridgeChanged = true;
         config.bridgePort = nextPort;
+      }
+      if (args.apiKey !== undefined) {
+        const rawKey = String(args.apiKey).trim();
+        const nextKey = rawKey === 'auto' ? generateApiKey() : rawKey;
+        if (nextKey !== (config.apiKey || '')) bridgeChanged = true;
+        config.apiKey = nextKey;
+      }
+      if (!isLoopbackHost(config.bridgeHost) && !config.apiKey) {
+        config.apiKey = generateApiKey();
+        bridgeChanged = true;
       }
       if (args.sillyTavernDir !== undefined) {
         config.sillyTavernDir = String(args.sillyTavernDir);
@@ -760,13 +873,30 @@ async function handleToolCall(name, args = {}) {
       }
       saveConfig(config);
       let bridgeInfo = null;
-      if (portChanged && bridgeRunning) {
-        bridgeInfo = await startBridge(config.bridgePort, false);
+      if (bridgeChanged && bridgeRunning) {
+        bridgeInfo = await startBridge({
+          host: config.bridgeHost,
+          port: config.bridgePort,
+          apiKey: config.apiKey,
+          persist: false,
+        });
       }
-      return { config, bridgeRunning, bridgeInfo };
+      const lanMode = !isLoopbackHost(config.bridgeHost);
+      return {
+        config,
+        authRequired: Boolean(config.apiKey),
+        ...(lanMode ? { lanEndpoints: getLanEndpoints(config.bridgePort) } : {}),
+        bridgeRunning,
+        bridgeInfo,
+      };
     }
     case 'bridge_start':
-      return await startBridge(args.port, args.persistPort !== false);
+      return await startBridge({
+        host: args.host,
+        port: args.port,
+        apiKey: args.apiKey,
+        persist: args.persistPort !== false,
+      });
     case 'bridge_stop': {
       const bridgeRes = await stopBridge();
       const stRes = args.stopSillyTavern ? stopSillyTavern() : null;
@@ -775,9 +905,14 @@ async function handleToolCall(name, args = {}) {
     case 'bridge_status': {
       const stPort = stRunningPort || config.sillyTavernPort;
       const stOnline = await checkPortOpen('127.0.0.1', stPort);
+      const lanMode = !isLoopbackHost(activeBridgeHost);
       return {
         bridgeRunning,
-        endpoint: bridgeRunning ? `http://${activeBridgeHost}:${activeBridgePort}/v1` : null,
+        host: activeBridgeHost,
+        port: activeBridgePort,
+        endpoint: bridgeRunning ? `http://${lanMode ? '127.0.0.1' : activeBridgeHost}:${activeBridgePort}/v1` : null,
+        authRequired: Boolean(activeApiKey),
+        ...(bridgeRunning && lanMode ? { lanEndpoints: getLanEndpoints(activeBridgePort) } : {}),
         config,
         sillyTavern: {
           online: stOnline,
@@ -830,7 +965,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'st-bridge', version: '1.0.0' },
+          serverInfo: { name: 'st-bridge', version: '1.1.0' },
         },
       });
       return;
